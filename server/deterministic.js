@@ -2178,18 +2178,21 @@ function alignTokensLcs(bTokens, cSlice, canonicalWordsSet, options = {}) {
           });
         }
 
-        // Check missing or differing terminal punctuation (e.g. missing full stop on AEROVIA or regimen)
+        // Check missing or differing terminal punctuation (e.g. missing full stop or comma on digital PDFs)
         const punctA = (ct.raw || '').match(/[.,;:!?]+$/)?.[0] || '';
         const punctB = (bt.raw || '').match(/[.,;:!?]+$/)?.[0] || '';
-        if (punctA && punctA !== punctB && (punctA === '.' || punctB === '.' || punctA === ':' || punctB === ':')) {
+        const isCriticalPunct = punctA === '.' || punctB === '.' || punctA === ':' || punctB === ':';
+        if (punctA !== punctB && ((!isOcr && (punctA || punctB)) || (punctA && isCriticalPunct))) {
           const punctIssue = punctA === '.' && !punctB
             ? "Missing punctuation: Expected '.' at end of sentence."
+            : punctA === ',' && !punctB
+            ? `Missing punctuation: Expected ',' after "${bt.raw}".`
             : `Punctuation Difference: Found "${bt.raw}", expected "${ct.raw}"`;
           issues.push(punctIssue);
           wordErrors.push({
             word: bt.raw,
             clean: bt.clean,
-            expected: punctA === '.' && !punctB ? '.' : ct.raw,
+            expected: !punctB && punctA ? punctA : (ct.raw || ''),
             issue: punctIssue,
             details: punctIssue,
             type: 'punctuation',
@@ -2380,7 +2383,7 @@ function alignTokensLcs(bTokens, cSlice, canonicalWordsSet, options = {}) {
     if (STOP_WORDS.has(cleanB) || STOP_WORDS.has(stripB)) {
       continue;
     }
-    if (canonicalWordsSet.has(stripB)) {
+    if (!options.isFullDocMode && canonicalWordsSet.has(stripB)) {
       continue;
     }
     if (!stripB || stripB.length <= 1) {
@@ -2434,7 +2437,8 @@ export function compareIsiLineByLine(textA, textB, options = {}) {
   // If Document B has an explicit ISI block, keep strict ISI isolation (ignore marketing banners/footers).
   // Otherwise (e.g. standard/reference/test PDFs without an "Important Safety Information" heading),
   // review ALL extracted lines word-by-word so no comments or errors are ever missed!
-  const linesB = classifiedB.isiLines.length > 0 ? classifiedB.isiLines : classifiedB.nonIsiLines;
+  const isFullDocMode = classifiedB.isiLines.length === 0;
+  const linesB = isFullDocMode ? classifiedB.nonIsiLines : classifiedB.isiLines;
   const nonIsiLinesB = classifiedB.nonIsiLines;
   const nonIsiLinesA = classifiedA.nonIsiLines.filter(
     (l) => !/training asset only/i.test(l.clean) && !/editorial qa/i.test(l.clean)
@@ -2751,10 +2755,12 @@ export function compareIsiLineByLine(textA, textB, options = {}) {
     }
 
     if (bestStart === -1) {
-      // Line in PDF B does not match any approved reference statement in PDF A.
-      // Per user directive: "rest images oif something is nit matchig ignore all just match only match in pdf a and highlight with green if not then red"
-      // Marketing headlines, email banners, references, reporting hotlines, and footers are ignored completely.
-      continue;
+      if (isFullDocMode && cCursor < canonicalTokens.length) {
+        bestStart = cCursor;
+      } else {
+        // Line in PDF B does not match any approved reference statement in PDF A (ISI mode ignores non-ISI banners/footers).
+        continue;
+      }
     }
 
     const currRefLine = canonicalTokens[bestStart]?.refLineIndex ?? -1;
@@ -2816,10 +2822,24 @@ export function compareIsiLineByLine(textA, textB, options = {}) {
     }
 
     // Use LCS alignment to accurately match tokens without greedy lookahead or cascaded false errors
-    const cSlice = canonicalTokens.slice(
-      tokenCursor,
-      Math.min(canonicalTokens.length, tokenCursor + bTokens.length + 12)
-    );
+    let sliceEnd = Math.min(canonicalTokens.length, tokenCursor + bTokens.length + 12);
+    if (isFullDocMode && tokenCursor < canonicalTokens.length) {
+      const startTok = canonicalTokens[tokenCursor];
+      const startRefLine = startTok.refLineIndex;
+      let lineEndIdx = tokenCursor;
+      while (lineEndIdx < sliceEnd && canonicalTokens[lineEndIdx].refLineIndex === startRefLine) {
+        lineEndIdx++;
+      }
+      const nextLineDiffSize =
+        lineEndIdx < sliceEnd &&
+        startTok.fontSize > 0 &&
+        canonicalTokens[lineEndIdx].fontSize > 0 &&
+        Math.abs(startTok.fontSize - canonicalTokens[lineEndIdx].fontSize) >= 1.5;
+      if (lineEndIdx < sliceEnd && ((bTokens.length <= 4 && nextLineDiffSize) || bestRawScore < 0.7)) {
+        sliceEnd = lineEndIdx;
+      }
+    }
+    const cSlice = canonicalTokens.slice(tokenCursor, sliceEnd);
     const alignmentRes = alignTokensLcs(bTokens, cSlice, canonicalWordsSet, {
       docBHasStyle,
       docBHasColor,
@@ -2827,6 +2847,7 @@ export function compareIsiLineByLine(textA, textB, options = {}) {
       baseSizeA,
       baseSizeB,
       isOcr: !!(lineB && lineB.box),
+      isFullDocMode,
     });
     tokenCursor += alignmentRes.consumedCount;
     issues.push(...alignmentRes.issues);
