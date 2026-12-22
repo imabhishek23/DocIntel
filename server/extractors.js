@@ -56,7 +56,7 @@ export async function extractDocumentText(filename, buffer) {
           .replace(/<br\s*\/?>/gi, '\n')
           .replace(/<li\b[^>]*>/gi, '• ')
           .replace(/<\/(?:p|h[1-6]|div|tr|li|blockquote)>/gi, '\n\n')
-          .replace(/<(?!\/?(?:b|i|u|font)\b)[^>]+>/g, '')
+          .replace(/<(?!\/?(?:b|i|u|sup|sub|font)\b)[^>]+>/g, '')
           .replace(/&amp;/g, '&')
           .replace(/&lt;/g, '<')
           .replace(/&gt;/g, '>')
@@ -174,6 +174,38 @@ function getColorCategory(color) {
 function assembleLineItems(lineItems) {
   if (!lineItems || lineItems.length === 0) return '';
   const sorted = lineItems.slice().sort((a, b) => a.x - b.x);
+
+  // Determine dominant baseline Y and font size weighted by non-space character count
+  const sized = sorted.filter((it) => (it.str || '').trim().length > 0);
+  let mainY = sorted[0].y;
+  let mainSize = sorted[0].fontSize || sorted[0].height || 10;
+  if (sized.length > 0) {
+    const yBuckets = new Map();
+    const sBuckets = new Map();
+    for (const it of sized) {
+      const weight = (it.str || '').trim().length || 1;
+      const yKey = Math.round(it.y * 2) / 2;
+      const sVal = it.fontSize || it.height || 10;
+      const sKey = Math.round(sVal * 2) / 2;
+      yBuckets.set(yKey, (yBuckets.get(yKey) || 0) + weight);
+      sBuckets.set(sKey, (sBuckets.get(sKey) || 0) + weight);
+    }
+    let bestYW = -1;
+    for (const [k, w] of yBuckets.entries()) {
+      if (w > bestYW) {
+        bestYW = w;
+        mainY = k;
+      }
+    }
+    let bestSW = -1;
+    for (const [k, w] of sBuckets.entries()) {
+      if (w > bestSW) {
+        bestSW = w;
+        mainSize = k;
+      }
+    }
+  }
+
   let lineStr = '';
 
   for (let i = 0; i < sorted.length; i++) {
@@ -184,7 +216,15 @@ function assembleLineItems(lineItems) {
       const gap = cur.x - prevEnd;
 
       // If gap is significant (> 1 pt) and neither previous ended with space nor current starts with space
-      if (gap > 1 && !prev.str.endsWith(' ') && !cur.str.startsWith(' ')) {
+      // Skip inserting space before a superscript/subscript touching the previous character
+      const curFs = cur.fontSize || cur.height || mainSize;
+      const isCurScript =
+        mainSize > 0 &&
+        curFs > 0 &&
+        curFs <= mainSize * 0.85 &&
+        (cur.y - mainY >= Math.max(1.5, mainSize * 0.12) || mainY - cur.y >= Math.max(1.0, mainSize * 0.10));
+      const gapThreshold = isCurScript ? Math.max(2.5, mainSize * 0.25) : 1;
+      if (gap > gapThreshold && !prev.str.endsWith(' ') && !cur.str.startsWith(' ')) {
         lineStr += ' ';
       }
     }
@@ -193,6 +233,11 @@ function assembleLineItems(lineItems) {
       lineStr += cur.str;
     } else {
       let t = cur.str;
+      const curSize = cur.fontSize || cur.height || 0;
+      const isSmaller = mainSize > 0 && curSize > 0 && curSize <= mainSize * 0.85;
+      const isSup = isSmaller && (cur.y - mainY) >= Math.max(1.5, mainSize * 0.12);
+      const isSub = isSmaller && (mainY - cur.y) >= Math.max(1.0, mainSize * 0.10);
+
       if (cur.isBold && cur.isItalic) {
         t = `<b><i>${t}</i></b>`;
       } else if (cur.isBold) {
@@ -203,8 +248,16 @@ function assembleLineItems(lineItems) {
       if (cur.isUnderline) {
         t = `<u>${t}</u>`;
       }
+      if (isSup) {
+        t = `<sup>${t}</sup>`;
+      } else if (isSub) {
+        t = `<sub>${t}</sub>`;
+      }
       if (cur.colorCategory && cur.colorCategory !== 'black') {
         t = `<font color="rgb(${cur.color.join(',')})" data-cat="${cur.colorCategory}">${t}</font>`;
+      }
+      if (curSize > 0 && !isSup && !isSub) {
+        t = `<span data-size="${Math.round(curSize * 10) / 10}">${t}</span>`;
       }
       lineStr += t;
     }
@@ -214,6 +267,8 @@ function assembleLineItems(lineItems) {
     .replace(/<\/b>(\s*)<b>/g, '$1')
     .replace(/<\/i>(\s*)<i>/g, '$1')
     .replace(/<\/u>(\s*)<u>/g, '$1')
+    .replace(/<\/sup>(\s*)<sup>/g, '$1')
+    .replace(/<\/sub>(\s*)<sub>/g, '$1')
     .replace(/<\/i><\/b>(\s*)<b><i>/g, '$1')
     .replace(/[ \t]+/g, ' ')
     .trim();
@@ -308,30 +363,36 @@ async function extractPdfText(buffer) {
       // Extract text show ops and their fill colors from operator list
       const opList = await page.getOperatorList();
       let currentFill = [0, 0, 0];
+      let currentStroke = [0, 0, 0];
       const colorStack = [];
       const textOps = [];
       let currentTransform = null;
       let largeImgObj = null;
       let imgTransform = null;
 
-      // Track transformation matrix and horizontal stroke lines for vector underlines
+      // Track transformation matrix and horizontal stroke/fill lines for vector underlines
       let ctm = [1, 0, 0, 1, 0, 0];
       const ctmStack = [];
       const underlineSegments = [];
 
+      // Column-vector matrix multiply matching applyTransform: M_new = M_old * M_local
       function multiplyMatrix(m1, m2) {
         return [
-          m1[0] * m2[0] + m1[1] * m2[2],
-          m1[0] * m2[1] + m1[1] * m2[3],
-          m1[2] * m2[0] + m1[3] * m2[2],
-          m1[2] * m2[1] + m1[3] * m2[3],
-          m1[4] * m2[0] + m1[5] * m2[2] + m2[4],
-          m1[4] * m2[1] + m1[5] * m2[3] + m2[5],
+          m1[0] * m2[0] + m1[2] * m2[1],
+          m1[1] * m2[0] + m1[3] * m2[1],
+          m1[0] * m2[2] + m1[2] * m2[3],
+          m1[1] * m2[2] + m1[3] * m2[3],
+          m1[0] * m2[4] + m1[2] * m2[5] + m1[4],
+          m1[1] * m2[4] + m1[3] * m2[5] + m1[5],
         ];
       }
 
       function applyTransform(x, y, m) {
         return [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]];
+      }
+
+      function toRgbByte(val) {
+        return Math.max(0, Math.min(255, Math.round(val)));
       }
 
       for (let i = 0; i < opList.fnArray.length; i++) {
@@ -349,33 +410,43 @@ async function extractPdfText(buffer) {
             imgTransform = currentTransform;
           }
         } else if (fn === pdfjs.OPS.save) {
-          colorStack.push([...currentFill]);
+          colorStack.push({ fill: [...currentFill], stroke: [...currentStroke] });
           ctmStack.push([...ctm]);
         } else if (fn === pdfjs.OPS.restore) {
-          if (colorStack.length > 0) currentFill = colorStack.pop();
+          if (colorStack.length > 0) {
+            const saved = colorStack.pop();
+            currentFill = saved.fill;
+            currentStroke = saved.stroke;
+          }
           if (ctmStack.length > 0) ctm = ctmStack.pop();
         } else if (fn === pdfjs.OPS.setFillRGBColor || fn === pdfjs.OPS.setStrokeRGBColor) {
           let [r, g, b] = args;
           if (r <= 1 && g <= 1 && b <= 1 && (r > 0 || g > 0 || b > 0)) {
-            r = Math.round(r * 255);
-            g = Math.round(g * 255);
-            b = Math.round(b * 255);
+            r *= 255;
+            g *= 255;
+            b *= 255;
           }
-          currentFill = [Math.round(r), Math.round(g), Math.round(b)];
+          const rgb = [toRgbByte(r), toRgbByte(g), toRgbByte(b)];
+          if (fn === pdfjs.OPS.setFillRGBColor) currentFill = rgb;
+          else currentStroke = rgb;
         } else if (fn === pdfjs.OPS.setFillGray || fn === pdfjs.OPS.setStrokeGray) {
           let gray = args[0];
-          if (gray <= 1 && gray > 0) gray = Math.round(gray * 255);
-          const gVal = Math.round(gray);
-          currentFill = [gVal, gVal, gVal];
+          if (gray <= 1 && gray > 0) gray *= 255;
+          const gVal = toRgbByte(gray);
+          if (fn === pdfjs.OPS.setFillGray) currentFill = [gVal, gVal, gVal];
+          else currentStroke = [gVal, gVal, gVal];
         } else if (fn === pdfjs.OPS.setFillCMYKColor || fn === pdfjs.OPS.setStrokeCMYKColor) {
           let [c, m, y, k] = args;
           if (c > 1 || m > 1 || y > 1 || k > 1) {
-            c = c / 100; m = m / 100; y = y / 100; k = k / 100;
+            c /= 100; m /= 100; y /= 100; k /= 100;
           }
-          const r = Math.round(255 * (1 - c) * (1 - k));
-          const g = Math.round(255 * (1 - m) * (1 - k));
-          const b = Math.round(255 * (1 - y) * (1 - k));
-          currentFill = [Math.max(0, Math.min(255, r)), Math.max(0, Math.min(255, g)), Math.max(0, Math.min(255, b))];
+          const rgb = [
+            toRgbByte(255 * (1 - c) * (1 - k)),
+            toRgbByte(255 * (1 - m) * (1 - k)),
+            toRgbByte(255 * (1 - y) * (1 - k)),
+          ];
+          if (fn === pdfjs.OPS.setFillCMYKColor) currentFill = rgb;
+          else currentStroke = rgb;
         } else if (fn === pdfjs.OPS.constructPath) {
           const [pathOps, pathArgs] = args || [];
           if (Array.isArray(pathOps) && Array.isArray(pathArgs)) {
@@ -383,15 +454,15 @@ async function extractPdfText(buffer) {
             let lastX = 0, lastY = 0;
             for (let j = 0; j < pathOps.length; j++) {
               const op = pathOps[j];
-              if (op === 13) {
+              if (op === pdfjs.OPS.moveTo) {
                 lastX = pathArgs[pIdx++];
                 lastY = pathArgs[pIdx++];
-              } else if (op === 14) {
+              } else if (op === pdfjs.OPS.lineTo) {
                 const curX = pathArgs[pIdx++];
                 const curY = pathArgs[pIdx++];
                 const p1 = applyTransform(lastX, lastY, ctm);
                 const p2 = applyTransform(curX, curY, ctm);
-                if (Math.abs(p1[1] - p2[1]) <= 3.5 && Math.abs(p1[0] - p2[0]) >= 8) {
+                if (Math.abs(p1[1] - p2[1]) <= 3.5 && Math.abs(p1[0] - p2[0]) >= 3) {
                   underlineSegments.push({
                     x1: Math.min(p1[0], p2[0]),
                     x2: Math.max(p1[0], p2[0]),
@@ -400,7 +471,17 @@ async function extractPdfText(buffer) {
                 }
                 lastX = curX;
                 lastY = curY;
-              } else if (op === 42) {
+              } else if (op === pdfjs.OPS.curveTo) {
+                pIdx += 4;
+                lastX = pathArgs[pIdx++];
+                lastY = pathArgs[pIdx++];
+              } else if (op === pdfjs.OPS.curveTo2 || op === pdfjs.OPS.curveTo3) {
+                pIdx += 2;
+                lastX = pathArgs[pIdx++];
+                lastY = pathArgs[pIdx++];
+              } else if (op === pdfjs.OPS.closePath) {
+                // no arguments
+              } else if (op === pdfjs.OPS.rectangle) {
                 const rx = pathArgs[pIdx++];
                 const ry = pathArgs[pIdx++];
                 const rw = pathArgs[pIdx++];
@@ -409,7 +490,7 @@ async function extractPdfText(buffer) {
                 const p2 = applyTransform(rx + rw, ry + rh, ctm);
                 const h = Math.abs(p2[1] - p1[1]);
                 const w = Math.abs(p2[0] - p1[0]);
-                if (h <= 3.5 && w >= 8) {
+                if (h <= 3.5 && w >= 3) {
                   underlineSegments.push({
                     x1: Math.min(p1[0], p2[0]),
                     x2: Math.max(p1[0], p2[0]),
@@ -426,7 +507,7 @@ async function extractPdfText(buffer) {
             const p2 = applyTransform(rx + rw, ry + rh, ctm);
             const h = Math.abs(p2[1] - p1[1]);
             const w = Math.abs(p2[0] - p1[0]);
-            if (h <= 3.5 && w >= 8) {
+            if (h <= 3.5 && w >= 3) {
               underlineSegments.push({
                 x1: Math.min(p1[0], p2[0]),
                 x2: Math.max(p1[0], p2[0]),
@@ -434,16 +515,25 @@ async function extractPdfText(buffer) {
               });
             }
           }
-        } else if (fn === pdfjs.OPS.showText || fn === pdfjs.OPS.showSpacedText) {
-          const glyphs = args[0];
+        } else if (
+          fn === pdfjs.OPS.showText ||
+          fn === pdfjs.OPS.showSpacedText ||
+          fn === pdfjs.OPS.nextLineShowText ||
+          fn === pdfjs.OPS.nextLineSetSpacingShowText
+        ) {
+          const glyphs = fn === pdfjs.OPS.nextLineSetSpacingShowText ? args[2] : args[0];
           let str = '';
-          if (fn === pdfjs.OPS.showText) {
-            str = glyphs.map((g) => (g && g.unicode !== undefined ? g.unicode : typeof g === 'string' ? g : '')).join('');
-          } else {
-            str = glyphs
-              .filter((x) => typeof x === 'object' && x && x.unicode !== undefined)
-              .map((x) => x.unicode)
-              .join('');
+          if (Array.isArray(glyphs)) {
+            if (fn === pdfjs.OPS.showSpacedText) {
+              str = glyphs
+                .filter((x) => typeof x === 'object' && x && x.unicode !== undefined)
+                .map((x) => x.unicode)
+                .join('');
+            } else {
+              str = glyphs
+                .map((g) => (g && g.unicode !== undefined ? g.unicode : typeof g === 'string' ? g : ''))
+                .join('');
+            }
           }
           if (str.trim().length > 0) {
             textOps.push({ str: str.trim(), color: [...currentFill] });
@@ -465,7 +555,10 @@ async function extractPdfText(buffer) {
               cachePath,
             });
           }
-          const scale = 2.5;
+          // Keep tall mobile/email screenshots sharp (~1100px wide) while bounding memory on very wide scans
+          const scale = largeImgObj.width > 1100
+            ? Math.max(1, Math.min(2.5, largeImgObj.width / 1100))
+            : 1;
           const { buf: bmpBuf } = createBmpBufferDownsampled(largeImgObj.width, largeImgObj.height, largeImgObj.data, scale);
           const ocrPromise = ocrWorkerInstance.recognize(bmpBuf, {}, { text: true, blocks: true });
           const maxTimeoutMs = (process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME) ? 3500 : 60000;
@@ -494,6 +587,25 @@ async function extractPdfText(buffer) {
                 const pdfW = Math.round(((x1 - x0) / largeImgObj.width) * scaleX);
                 const pdfH = Math.round(((y1 - y0) / largeImgObj.height) * scaleY);
 
+                // Compact exact per-word boxes: [x, y, w, h, text]
+                const wordBoxes = Array.isArray(l.words)
+                  ? l.words
+                      .filter((w) => w && w.text && w.text.trim() && w.bbox)
+                      .map((w) => {
+                        const wx0 = w.bbox.x0 * scale;
+                        const wy0 = w.bbox.y0 * scale;
+                        const wx1 = w.bbox.x1 * scale;
+                        const wy1 = w.bbox.y1 * scale;
+                        return [
+                          Math.round(transX + (wx0 / largeImgObj.width) * scaleX),
+                          Math.round(transY + ((largeImgObj.height - wy1) / largeImgObj.height) * scaleY),
+                          Math.max(1, Math.round(((wx1 - wx0) / largeImgObj.width) * scaleX)),
+                          Math.max(1, Math.round(((wy1 - wy0) / largeImgObj.height) * scaleY)),
+                          w.text.trim(),
+                        ];
+                      })
+                  : [];
+
                 const cx = Math.floor((x0 + x1) / 2);
                 const cy = Math.floor((y0 + y1) / 2);
                 const sampled = sampleColorFromImage(largeImgObj, cx, cy);
@@ -503,7 +615,9 @@ async function extractPdfText(buffer) {
                 if (cat !== 'black') {
                   taggedText = `<font color="rgb(${sampled.join(',')})" data-cat="${cat}">${lineText}</font>`;
                 }
-                taggedText += ` <!-- BOX:{"x":${pdfX},"y":${pdfY},"w":${pdfW},"h":${pdfH},"page":${pageNum}} -->`;
+                const boxObj = { x: pdfX, y: pdfY, w: pdfW, h: pdfH, page: pageNum };
+                if (wordBoxes.length > 0) boxObj.words = wordBoxes;
+                taggedText += ` <!-- BOX:${JSON.stringify(boxObj)} -->`;
                 pageLines.push(taggedText);
               });
             });
@@ -609,102 +723,165 @@ async function extractPdfText(buffer) {
         const itemX = item.transform[4];
         const itemY = item.transform[5];
         const itemW = item.width || 0;
-        const matchingUnderline = underlineSegments.find(
-          (u) => Math.abs(u.y - itemY) <= 4.5 && u.x1 <= itemX + 5 && u.x2 >= itemX + 10
-        );
-        if (matchingUnderline) {
-          if (matchingUnderline.x2 >= itemX + itemW - 6) {
-            isUnderline = true;
-          } else if (matchingUnderline.x2 < itemX + itemW - 12) {
-            const targetW = matchingUnderline.x2 - itemX;
-            let splitIdx = -1;
-            const matchingOp = textOps.find(
-              (op) => op.str && op.str.length >= 3 && item.str.startsWith(op.str)
-            );
-            if (matchingOp) {
-              splitIdx = matchingOp.str.length;
-            } else {
-              const approxIdx = Math.round(item.str.length * (targetW / (itemW || 1)));
-              const searchSlice = item.str.slice(0, Math.min(item.str.length, approxIdx + 6));
-              const lastPeriod = searchSlice.lastIndexOf('.');
-              if (lastPeriod !== -1 && Math.abs(lastPeriod - approxIdx) < 8) {
-                splitIdx = lastPeriod + 1;
-              } else {
-                const lastSpace = searchSlice.lastIndexOf(' ');
-                splitIdx = (lastSpace !== -1 && Math.abs(lastSpace - approxIdx) < 8) ? lastSpace : approxIdx;
-              }
-            }
-            if (splitIdx > 0 && splitIdx < item.str.length) {
-              const strUnderlined = item.str.slice(0, splitIdx);
-              const strRemaining = item.str.slice(splitIdx);
-              itemObjects.push({
-                str: strUnderlined,
-                x: itemX,
-                y: itemY,
-                width: targetW,
-                height: item.height || 10,
-                isBold,
-                isItalic,
-                isUnderline: true,
-                color: matchedColor,
-                colorCategory: getColorCategory(matchedColor),
-              });
-              itemObjects.push({
-                str: strRemaining,
-                x: itemX + targetW,
-                y: itemY,
-                width: Math.max(0, itemW - targetW),
-                height: item.height || 10,
-                isBold,
-                isItalic,
-                isUnderline: false,
-                color: matchedColor,
-                colorCategory: getColorCategory(matchedColor),
-              });
-              continue;
-            } else {
-              isUnderline = true;
-            }
+        const itemH = item.height || 10;
+        const rawScaleSize = Math.hypot(item.transform[0] || 0, item.transform[1] || 0);
+        const fontSize = Math.round((rawScaleSize > 0 ? rawScaleSize : itemH) * 10) / 10;
+
+        // Collect all horizontal underline strokes situated at/just below this item's baseline
+        const overlappingUnderlines = underlineSegments
+          .filter((u) => {
+            const belowOk = u.y >= itemY - Math.max(5.5, fontSize * 0.55);
+            const aboveOk = u.y <= itemY + Math.max(1.5, fontSize * 0.12);
+            if (!belowOk || !aboveOk) return false;
+            const overlapStart = Math.max(itemX, u.x1);
+            const overlapEnd = Math.min(itemX + itemW, u.x2);
+            return overlapEnd - overlapStart >= Math.min(3, Math.max(1, itemW * 0.4));
+          })
+          .sort((a, b) => a.x1 - b.x1);
+
+        const pushItem = (str, x, w, underlined) => {
+          if (!str) return;
+          itemObjects.push({
+            str,
+            x,
+            y: itemY,
+            width: w,
+            height: itemH,
+            fontSize,
+            isBold,
+            isItalic,
+            isUnderline: underlined,
+            color: matchedColor,
+            colorCategory: getColorCategory(matchedColor),
+          });
+        };
+
+        if (isUnderline || overlappingUnderlines.length === 0 || itemW <= 0 || item.str.length === 0) {
+          pushItem(item.str, itemX, itemW, isUnderline || overlappingUnderlines.length > 0);
+          continue;
+        }
+
+        // Merge overlapping/touching underline intervals clipped to [itemX, itemX + itemW]
+        const mergedRanges = [];
+        for (const u of overlappingUnderlines) {
+          const s = Math.max(itemX, u.x1);
+          const e = Math.min(itemX + itemW, u.x2);
+          if (e - s < 1) continue;
+          if (mergedRanges.length > 0 && s <= mergedRanges[mergedRanges.length - 1][1] + 2) {
+            mergedRanges[mergedRanges.length - 1][1] = Math.max(mergedRanges[mergedRanges.length - 1][1], e);
+          } else {
+            mergedRanges.push([s, e]);
           }
         }
 
-        itemObjects.push({
-          str: item.str,
-          x: item.transform[4],
-          y: item.transform[5],
-          width: item.width || 0,
-          height: item.height || 10,
-          isBold,
-          isItalic,
-          isUnderline,
-          color: matchedColor,
-          colorCategory: getColorCategory(matchedColor),
-        });
+        if (mergedRanges.length === 0) {
+          pushItem(item.str, itemX, itemW, false);
+          continue;
+        }
+
+        // Full item underlined
+        if (mergedRanges.length === 1 && mergedRanges[0][0] <= itemX + 4 && mergedRanges[0][1] >= itemX + itemW - 4) {
+          pushItem(item.str, itemX, itemW, true);
+          continue;
+        }
+
+        // Helper to snap a pixel X offset to the closest exact textOp boundary or word/punctuation boundary
+        const snapSplitIndex = (targetX, minIdx, maxIdx, isEnd) => {
+          const targetW = targetX - itemX;
+          if (minIdx === 0 && !isEnd && targetW <= 4) return 0;
+          if (isEnd && itemW - targetW <= 4) return item.str.length;
+
+          // 1. Prefer exact prefix match from PDF textOps (e.g. "Keep a current list of all medicines.")
+          if (isEnd && minIdx === 0) {
+            const matchingOp = textOps.find(
+              (op) => op.str && op.str.length >= 3 && item.str.startsWith(op.str) && Math.abs((op.str.length / item.str.length) * itemW - targetW) < Math.max(18, itemW * 0.12)
+            );
+            if (matchingOp) return Math.min(maxIdx, Math.max(minIdx, matchingOp.str.length));
+          }
+
+          // 2. Proportional character index snapped to nearest punctuation or whitespace boundary
+          const approxIdx = Math.round(item.str.length * (targetW / (itemW || 1)));
+          const clamped = Math.min(maxIdx, Math.max(minIdx, approxIdx));
+          const winStart = Math.max(minIdx, clamped - 6);
+          const winEnd = Math.min(maxIdx, clamped + 6);
+          let bestIdx = clamped;
+          let bestDist = Infinity;
+
+          for (let k = winStart; k <= winEnd; k++) {
+            const prevCh = k > 0 ? item.str[k - 1] : ' ';
+            const curCh = k < item.str.length ? item.str[k] : ' ';
+            const isBoundary = isEnd
+              ? (prevCh === '.' || prevCh === ':' || prevCh === ',' || prevCh === ';' || curCh === ' ')
+              : (prevCh === ' ' || curCh === ' ');
+            if (isBoundary) {
+              const d = Math.abs(k - approxIdx);
+              if (d < bestDist) {
+                bestDist = d;
+                bestIdx = k;
+              }
+            }
+          }
+          return bestIdx;
+        };
+
+        // Split item into alternating plain / underlined / plain segments
+        let charCursor = 0;
+        let xCursor = itemX;
+        for (const [rs, re] of mergedRanges) {
+          const startIdx = snapSplitIndex(rs, charCursor, item.str.length, false);
+          const endIdx = snapSplitIndex(re, Math.max(charCursor, startIdx), item.str.length, true);
+          if (startIdx > charCursor) {
+            const seg = item.str.slice(charCursor, startIdx);
+            const segW = Math.max(0, rs - xCursor);
+            pushItem(seg, xCursor, segW, false);
+            xCursor = rs;
+            charCursor = startIdx;
+          }
+          if (endIdx > startIdx) {
+            const seg = item.str.slice(startIdx, endIdx);
+            const segW = Math.max(0, re - Math.max(xCursor, rs));
+            pushItem(seg, Math.max(xCursor, rs), segW, true);
+            xCursor = re;
+            charCursor = endIdx;
+          }
+        }
+        if (charCursor < item.str.length) {
+          const seg = item.str.slice(charCursor);
+          pushItem(seg, xCursor, Math.max(0, itemX + itemW - xCursor), false);
+        }
       }
 
       // 2. Sort items spatially: Y descending (top of page first), X ascending (left to right)
-      // Items within 4pt vertically are on the same line
+      // Items within 5pt vertically are sorted left-to-right on the same line
       itemObjects.sort((a, b) => {
-        if (Math.abs(a.y - b.y) <= 4) {
+        if (Math.abs(a.y - b.y) <= 5) {
           return a.x - b.x;
         }
         return b.y - a.y;
       });
 
-      // 3. Cluster items into visual lines
+      // 3. Cluster items into visual lines (keeping superscripts & subscripts attached to their parent baseline)
       const pageLines = [];
       let currentLine = [];
       let currentBaselineY = null;
+      let currentMainHeight = 12;
       let prevBaselineY = null;
       let avgItemHeight = 12;
 
       for (const item of itemObjects) {
         const y = item.y;
-        const height = item.height || 12;
-        avgItemHeight = height;
-        const threshold = Math.max(4, Math.min(6, height * 0.5));
+        const height = item.fontSize || item.height || 12;
+        const baseThreshold = Math.max(4, Math.min(6, currentMainHeight * 0.5));
+        const isSmallScript =
+          currentLine.length > 0 &&
+          height <= currentMainHeight * 0.82 &&
+          Math.abs(y - currentBaselineY) <= Math.max(6, currentMainHeight * 0.72);
+        const sameLine =
+          currentBaselineY === null ||
+          Math.abs(y - currentBaselineY) <= baseThreshold ||
+          isSmallScript;
 
-        if (currentBaselineY === null || Math.abs(y - currentBaselineY) > threshold) {
+        if (!sameLine) {
           if (currentLine.length > 0) {
             const assembled = assembleLineItems(currentLine);
             if (assembled) {
@@ -720,8 +897,16 @@ async function extractPdfText(buffer) {
           }
           currentLine = [item];
           currentBaselineY = y;
+          currentMainHeight = height;
+          avgItemHeight = height;
         } else {
           currentLine.push(item);
+          // Only let larger / normal-sized items set the line baseline (never a leading superscript)
+          if (currentBaselineY === null || height > currentMainHeight * 1.15) {
+            currentBaselineY = y;
+            currentMainHeight = height;
+            avgItemHeight = height;
+          }
         }
       }
 

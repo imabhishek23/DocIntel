@@ -1220,11 +1220,13 @@ export function isColorMismatch(colorA, colorB, catA, catB, tokenA, tokenB) {
   return false;
 }
 
-export function getStyleLabel(isBold, isItalic, isUnderline) {
+export function getStyleLabel(isBold, isItalic, isUnderline, isSuperscript, isSubscript) {
   const parts = [];
   if (isBold) parts.push('bold');
   if (isItalic) parts.push('italic');
   if (isUnderline) parts.push('underlined');
+  if (isSuperscript) parts.push('superscript');
+  if (isSubscript) parts.push('subscript');
   return parts.length > 0 ? parts.join(' ') : 'regular';
 }
 
@@ -1268,63 +1270,174 @@ function extractStyledTokensHelper(text) {
   let isBold = false;
   let isItalic = false;
   let isUnderline = false;
-  let currentColor = null;
-  let colorCategory = 'black';
+  let isSuperscript = false;
+  let isSubscript = false;
+  const colorStack = [{ color: null, category: 'black' }];
+  const sizeStack = [null];
+  const tagKindStack = [];
+
+  const currentColorObj = () => colorStack[colorStack.length - 1] || { color: null, category: 'black' };
+  const currentFontSize = () => sizeStack[sizeStack.length - 1];
 
   const parts = strippedText.split(/(<\/?[a-zA-Z0-9_-]+(?:\s+[^>]*)?>)/gi);
+
+  let curTok = null;
+  const flushToken = () => {
+    if (!curTok || !curTok.raw) {
+      curTok = null;
+      return;
+    }
+    const w = curTok.raw;
+    const isSymbolOnly = /^[^a-zA-Z0-9]+$/.test(w);
+    const hasCore = curTok.coreChars > 0;
+    const pick = (coreVal, anyVal) => (hasCore ? coreVal : anyVal);
+    tokens.push({
+      raw: w,
+      clean: (w || '').replace(/[–—−‑]/g, '-').replace(/^[.,;:!?'"–—\-()\[\]]+|[.,;:!?'"–—\-()\[\]]+$/g, ''),
+      norm: (w || '').replace(/[–—−‑]/g, '-').toLowerCase().replace(/^[^\w]+|[^\w]+$/g, ''),
+      isBold: pick(curTok.coreBold, curTok.anyBold),
+      isItalic: pick(curTok.coreItalic, curTok.anyItalic),
+      isUnderline: pick(curTok.coreUnderline, curTok.anyUnderline),
+      isSuperscript: curTok.anySup && !curTok.coreNonSup,
+      isSubscript: curTok.anySub && !curTok.coreNonSub,
+      hasSuperscript: curTok.anySup,
+      hasSubscript: curTok.anySub,
+      fontSize: curTok.coreFontSize ?? curTok.anyFontSize ?? null,
+      color: curTok.coreColor ?? curTok.anyColor ?? null,
+      colorCategory: curTok.coreColorCat ?? curTok.anyColorCat ?? 'black',
+      isSymbolOnly,
+    });
+    curTok = null;
+  };
 
   for (const part of parts) {
     if (!part) continue;
     const lower = part.toLowerCase();
-    if (lower.startsWith('<b') && !lower.startsWith('</b')) {
+    if (lower.startsWith('<b') && !lower.startsWith('</b') && /^<b(?:\s|>)/.test(lower)) {
       isBold = true;
     } else if (lower.startsWith('</b')) {
       isBold = false;
-    } else if (lower.startsWith('<i') && !lower.startsWith('</i')) {
+    } else if (lower.startsWith('<i') && !lower.startsWith('</i') && /^<i(?:\s|>)/.test(lower)) {
       isItalic = true;
     } else if (lower.startsWith('</i')) {
       isItalic = false;
-    } else if (lower.startsWith('<u') && !lower.startsWith('</u')) {
+    } else if (lower.startsWith('<u') && !lower.startsWith('</u') && /^<u(?:\s|>)/.test(lower)) {
       isUnderline = true;
     } else if (lower.startsWith('</u')) {
       isUnderline = false;
+    } else if (lower.startsWith('<sup') && !lower.startsWith('</sup')) {
+      isSuperscript = true;
+    } else if (lower.startsWith('</sup')) {
+      isSuperscript = false;
+    } else if (lower.startsWith('<sub') && !lower.startsWith('</sub')) {
+      isSubscript = true;
+    } else if (lower.startsWith('</sub')) {
+      isSubscript = false;
     } else if (lower.startsWith('<font') || lower.startsWith('<c') || lower.startsWith('<span')) {
       const matchRgb = part.match(/color=["']?rgb\((\d+),\s*(\d+),\s*(\d+)\)["']?/i);
       const matchHex = part.match(/color=["']?#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})["']?/i);
       const matchCat = part.match(/(?:cat|data-cat)=["']?([^"'>\s]+)["']?/i);
-      if (matchRgb) {
-        currentColor = [parseInt(matchRgb[1], 10), parseInt(matchRgb[2], 10), parseInt(matchRgb[3], 10)];
-        colorCategory = getColorCategory(currentColor);
-      } else if (matchHex) {
-        currentColor = [parseInt(matchHex[1], 16), parseInt(matchHex[2], 16), parseInt(matchHex[3], 16)];
-        colorCategory = getColorCategory(currentColor);
+      const matchSize = part.match(/data-size=["']?([0-9]+(?:\.[0-9]+)?)["']?/i);
+      const hasColorAttr = !!(matchRgb || matchHex || matchCat);
+      const hasSizeAttr = !!matchSize;
+
+      if (hasColorAttr) {
+        let c = currentColorObj().color;
+        let cat = currentColorObj().category;
+        if (matchRgb) {
+          c = [parseInt(matchRgb[1], 10), parseInt(matchRgb[2], 10), parseInt(matchRgb[3], 10)];
+          cat = getColorCategory(c);
+        } else if (matchHex) {
+          c = [parseInt(matchHex[1], 16), parseInt(matchHex[2], 16), parseInt(matchHex[3], 16)];
+          cat = getColorCategory(c);
+        }
+        if (matchCat && matchCat[1] && !matchCat[1].startsWith('rgb') && matchCat[1] !== 'black') {
+          cat = matchCat[1];
+        }
+        colorStack.push({ color: c, category: cat });
       }
-      if (matchCat && matchCat[1] && !matchCat[1].startsWith('rgb') && matchCat[1] !== 'black') {
-        colorCategory = matchCat[1];
+      if (hasSizeAttr) {
+        sizeStack.push(parseFloat(matchSize[1]));
       }
+      tagKindStack.push({ color: hasColorAttr, size: hasSizeAttr });
     } else if (lower.startsWith('</font') || lower.startsWith('</c') || lower.startsWith('</span')) {
-      currentColor = null;
-      colorCategory = 'black';
+      const popped = tagKindStack.pop();
+      if (popped) {
+        if (popped.color && colorStack.length > 1) colorStack.pop();
+        if (popped.size && sizeStack.length > 1) sizeStack.pop();
+      } else if (colorStack.length > 1) {
+        colorStack.pop();
+      }
     } else if (!part.startsWith('<')) {
-      const words = part.match(/\S+/g);
-      if (words) {
-        for (const w of words) {
-          const isSymbolOnly = /^[^a-zA-Z0-9]+$/.test(w);
-          tokens.push({
-            raw: w,
-            clean: (w || '').replace(/[–—−‑]/g, '-').replace(/^[.,;:!?'"–—\-()\[\]]+|[.,;:!?'"–—\-()\[\]]+$/g, ''),
-            norm: (w || '').replace(/[–—−‑]/g, '-').toLowerCase().replace(/^[^\w]+|[^\w]+$/g, ''),
-            isBold,
-            isItalic,
-            isUnderline,
-            color: currentColor,
-            colorCategory,
-            isSymbolOnly,
-          });
+      // Split into alternating whitespace / non-whitespace runs so inline tags never tear a word or punctuation apart!
+      const segs = part.split(/(\s+)/);
+      const cObj = currentColorObj();
+      const fSize = currentFontSize();
+      for (const seg of segs) {
+        if (!seg) continue;
+        if (/^\s+$/.test(seg)) {
+          flushToken();
+        } else {
+          if (!curTok) {
+            curTok = {
+              raw: '',
+              coreChars: 0,
+              coreBold: false,
+              anyBold: false,
+              coreItalic: false,
+              anyItalic: false,
+              coreUnderline: false,
+              anyUnderline: false,
+              anySup: false,
+              coreNonSup: false,
+              anySub: false,
+              coreNonSub: false,
+              coreFontSize: null,
+              anyFontSize: null,
+              coreColor: null,
+              anyColor: null,
+              coreColorCat: null,
+              anyColorCat: null,
+            };
+          }
+          curTok.raw += seg;
+          const segAlphaCount = (seg.match(/[a-zA-Z0-9]/g) || []).length;
+          const isCore = segAlphaCount > 0;
+          if (isBold) curTok.anyBold = true;
+          if (isItalic) curTok.anyItalic = true;
+          if (isUnderline) curTok.anyUnderline = true;
+          if (isSuperscript) curTok.anySup = true;
+          if (isSubscript) curTok.anySub = true;
+          if (fSize !== null && curTok.anyFontSize === null) curTok.anyFontSize = fSize;
+          if (cObj.color && curTok.anyColor === null) {
+            curTok.anyColor = cObj.color;
+            curTok.anyColorCat = cObj.category;
+          } else if (curTok.anyColorCat === null && cObj.category !== 'black') {
+            curTok.anyColorCat = cObj.category;
+          }
+
+          if (isCore) {
+            curTok.coreChars += segAlphaCount;
+            if (isBold) curTok.coreBold = true;
+            if (isItalic) curTok.coreItalic = true;
+            if (isUnderline) curTok.coreUnderline = true;
+            if (!isSuperscript) curTok.coreNonSup = true;
+            if (!isSubscript) curTok.coreNonSub = true;
+            if (fSize !== null && curTok.coreFontSize === null && !isSuperscript && !isSubscript) {
+              curTok.coreFontSize = fSize;
+            }
+            if (cObj.color && curTok.coreColor === null) {
+              curTok.coreColor = cObj.color;
+              curTok.coreColorCat = cObj.category;
+            } else if (curTok.coreColorCat === null && cObj.category !== 'black') {
+              curTok.coreColorCat = cObj.category;
+            }
+          }
         }
       }
     }
   }
+  flushToken();
   return tokens;
 }
 
@@ -1798,7 +1911,7 @@ const STOP_WORDS = new Set([
   'what', 'when', 'where', 'which', 'while', 'who', 'whom', 'why', 'with', 'would', 'you', 'your', 'yours',
 ]);
 
-function isTokensEquivalent(ct, bt) {
+function isTokensEquivalent(ct, bt, isOcr = false) {
   if (!ct || !bt) return false;
 
   // If tokens contain differing medical/dosage units (e.g. 10mg vs 10mcg), they are NEVER equivalent!
@@ -1817,10 +1930,12 @@ function isTokensEquivalent(ct, bt) {
   if (stripA && stripA === stripB) return true;
   if (ct.norm && bt.norm && ct.norm === bt.norm) return true;
   if (ct.clean && bt.clean && ct.clean.toLowerCase() === bt.clean.toLowerCase()) return true;
-  if (ct.norm && bt.norm && isOcrWordMatch(ct.norm, bt.norm)) return true;
-  if (stripA && stripB && isOcrWordMatch(stripA, stripB)) return true;
-  const isUgtOcr = ct.norm?.replace(/[1l|!]/g, 'i') === bt.norm?.replace(/[1l|!]/g, 'i');
-  if (isUgtOcr) return true;
+  if (isOcr) {
+    if (ct.norm && bt.norm && isOcrWordMatch(ct.norm, bt.norm)) return true;
+    if (stripA && stripB && isOcrWordMatch(stripA, stripB)) return true;
+    const isUgtOcr = ct.norm?.replace(/[1l|!]/g, 'i') === bt.norm?.replace(/[1l|!]/g, 'i');
+    if (isUgtOcr) return true;
+  }
   return false;
 }
 
@@ -1870,13 +1985,14 @@ function alignTokensLcs(bTokens, cSlice, canonicalWordsSet, options = {}) {
     return { consumedCount: 0, issues, wordErrors, formattingErrors: [] };
   }
 
+  const isOcr = !!options.isOcr;
   const dp = Array.from({ length: M + 1 }, () => new Int32Array(N + 1));
 
   for (let i = 1; i <= M; i++) {
     const bt = bTokens[i - 1];
     for (let j = 1; j <= N; j++) {
       const ct = cSlice[j - 1];
-      if (isTokensEquivalent(ct, bt) && !hasDifferentNumbers(ct, bt)) {
+      if (isTokensEquivalent(ct, bt, isOcr) && !hasDifferentNumbers(ct, bt)) {
         dp[i][j] = dp[i - 1][j - 1] + 1;
       } else {
         dp[i][j] = Math.max(dp[i - 1][j], dp[i][j - 1]);
@@ -1901,7 +2017,7 @@ function alignTokensLcs(bTokens, cSlice, canonicalWordsSet, options = {}) {
     if (i > 0 && j > 0) {
       const bt = bTokens[i - 1];
       const ct = cSlice[j - 1];
-      if (isTokensEquivalent(ct, bt) && !hasDifferentNumbers(ct, bt) && dp[i][j] === dp[i - 1][j - 1] + 1) {
+      if (isTokensEquivalent(ct, bt, isOcr) && !hasDifferentNumbers(ct, bt) && dp[i][j] === dp[i - 1][j - 1] + 1) {
         alignedPairs.unshift({ bt, ct, bIdx: i - 1, cIdx: j - 1, match: true });
         i--;
         j--;
@@ -1928,7 +2044,118 @@ function alignTokensLcs(bTokens, cSlice, canonicalWordsSet, options = {}) {
   const wordErrors = [];
   const formattingErrors = [];
 
-  for (const pair of alignedPairs) {
+  // Pre-pass: detect intra-line word splits (e.g. "patient s" vs "patients") and merges (e.g. "ofall" vs "of all")
+  const consumedPairIndices = new Set();
+  for (let pIdx = 0; pIdx < alignedPairs.length; pIdx++) {
+    const p = alignedPairs[pIdx];
+    if (p.match || consumedPairIndices.has(pIdx)) continue;
+
+    // Case 1: Word split across extra space — e.g. B has ["patient", "s"] vs A has ["patients"]
+    if (p.bt && p.ct && pIdx + 1 < alignedPairs.length) {
+      const pNext = alignedPairs[pIdx + 1];
+      if (!pNext.match && pNext.bt && !pNext.ct && !consumedPairIndices.has(pIdx + 1)) {
+        const joinedB = stripAlphanum(p.bt.raw + pNext.bt.raw);
+        const normA = stripAlphanum(p.ct.raw);
+        if (normA.length >= 3 && joinedB === normA) {
+          const foundPhrase = `${p.bt.raw} ${pNext.bt.raw}`;
+          const issueMsg = `Spacing Difference: Found "${foundPhrase}", expected "${p.ct.raw}"`;
+          issues.push(issueMsg);
+          wordErrors.push({
+            word: foundPhrase,
+            clean: foundPhrase,
+            expected: p.ct.raw,
+            issue: issueMsg,
+            details: issueMsg,
+            type: 'spacing',
+            bStartIdx: p.bIdx,
+            bEndIdx: pNext.bIdx + 1,
+          });
+          consumedPairIndices.add(pIdx);
+          consumedPairIndices.add(pIdx + 1);
+          continue;
+        }
+      }
+      // Reverse order: B has [extra "patient", subst "s"] vs A has ["patients"]
+      if (!pNext.match && pNext.bt && !consumedPairIndices.has(pIdx + 1) && !p.ct && pNext.ct) {
+        const joinedB = stripAlphanum(p.bt.raw + pNext.bt.raw);
+        const normA = stripAlphanum(pNext.ct.raw);
+        if (normA.length >= 3 && joinedB === normA) {
+          const foundPhrase = `${p.bt.raw} ${pNext.bt.raw}`;
+          const issueMsg = `Spacing Difference: Found "${foundPhrase}", expected "${pNext.ct.raw}"`;
+          issues.push(issueMsg);
+          wordErrors.push({
+            word: foundPhrase,
+            clean: foundPhrase,
+            expected: pNext.ct.raw,
+            issue: issueMsg,
+            details: issueMsg,
+            type: 'spacing',
+            bStartIdx: p.bIdx,
+            bEndIdx: pNext.bIdx + 1,
+          });
+          consumedPairIndices.add(pIdx);
+          consumedPairIndices.add(pIdx + 1);
+          continue;
+        }
+      }
+    }
+    if (p.bt && !p.ct && pIdx + 1 < alignedPairs.length) {
+      const pNext = alignedPairs[pIdx + 1];
+      if (!pNext.match && pNext.bt && pNext.ct && !consumedPairIndices.has(pIdx + 1)) {
+        const joinedB = stripAlphanum(p.bt.raw + pNext.bt.raw);
+        const normA = stripAlphanum(pNext.ct.raw);
+        if (normA.length >= 3 && joinedB === normA) {
+          const foundPhrase = `${p.bt.raw} ${pNext.bt.raw}`;
+          const issueMsg = `Spacing Difference: Found "${foundPhrase}", expected "${pNext.ct.raw}"`;
+          issues.push(issueMsg);
+          wordErrors.push({
+            word: foundPhrase,
+            clean: foundPhrase,
+            expected: pNext.ct.raw,
+            issue: issueMsg,
+            details: issueMsg,
+            type: 'spacing',
+            bStartIdx: p.bIdx,
+            bEndIdx: pNext.bIdx + 1,
+          });
+          consumedPairIndices.add(pIdx);
+          consumedPairIndices.add(pIdx + 1);
+          continue;
+        }
+      }
+    }
+
+    // Case 2: Word merge (missing space) — e.g. B has ["ofall"] vs A has ["of", "all"]
+    if (p.bt && pIdx + 1 < alignedPairs.length) {
+      const pNext = alignedPairs[pIdx + 1];
+      if (!pNext.match && !pNext.bt && p.ct && pNext.ct && !consumedPairIndices.has(pIdx + 1)) {
+        const normB = stripAlphanum(p.bt.raw);
+        const joinedA = stripAlphanum(p.ct.raw + pNext.ct.raw);
+        if (normB.length >= 3 && normB === joinedA) {
+          const expectedPhrase = `${p.ct.raw} ${pNext.ct.raw}`;
+          const issueMsg = `Spacing Difference: Found "${p.bt.raw}", expected "${expectedPhrase}"`;
+          issues.push(issueMsg);
+          wordErrors.push({
+            word: p.bt.raw,
+            clean: p.bt.clean,
+            expected: expectedPhrase,
+            issue: issueMsg,
+            details: issueMsg,
+            type: 'spacing',
+            bStartIdx: p.bIdx,
+            bEndIdx: p.bIdx + 1,
+          });
+          consumedPairIndices.add(pIdx);
+          consumedPairIndices.add(pIdx + 1);
+          continue;
+        }
+      }
+    }
+  }
+
+  for (let pIdx = 0; pIdx < alignedPairs.length; pIdx++) {
+    if (consumedPairIndices.has(pIdx)) continue;
+    const pair = alignedPairs[pIdx];
     const { bt, ct, bIdx } = pair;
     if (!bt) continue;
 
@@ -1951,7 +2178,7 @@ function alignTokensLcs(bTokens, cSlice, canonicalWordsSet, options = {}) {
           });
         }
 
-        // Check missing or differing terminal punctuation (e.g. missing full stop on AEROVIA)
+        // Check missing or differing terminal punctuation (e.g. missing full stop on AEROVIA or regimen)
         const punctA = (ct.raw || '').match(/[.,;:!?]+$/)?.[0] || '';
         const punctB = (bt.raw || '').match(/[.,;:!?]+$/)?.[0] || '';
         if (punctA && punctA !== punctB && (punctA === '.' || punctB === '.' || punctA === ':' || punctB === ':')) {
@@ -1971,13 +2198,17 @@ function alignTokensLcs(bTokens, cSlice, canonicalWordsSet, options = {}) {
           });
         }
 
-        // Check bold / italic / underline styling differences (only if Document B has styling metadata)
+        // Check bold / italic / underline / superscript / subscript styling differences (only if Document B has styling metadata)
         const isBoldA = !!ct.isBold;
         const isItalicA = !!ct.isItalic;
         const isUnderlineA = !!ct.isUnderline;
+        const isSupA = !!ct.isSuperscript || !!ct.hasSuperscript;
+        const isSubA = !!ct.isSubscript || !!ct.hasSubscript;
         const isBoldB = !!bt.isBold;
         const isItalicB = !!bt.isItalic;
         const isUnderlineB = !!bt.isUnderline;
+        const isSupB = !!bt.isSuperscript || !!bt.hasSuperscript;
+        const isSubB = !!bt.isSubscript || !!bt.hasSubscript;
 
         if (options.docBHasStyle && (isBoldA !== isBoldB || isItalicA !== isItalicB || isUnderlineA !== isUnderlineB)) {
           const expStyle = getStyleLabel(isBoldA, isItalicA, isUnderlineA);
@@ -1995,6 +2226,50 @@ function alignTokensLcs(bTokens, cSlice, canonicalWordsSet, options = {}) {
             bStartIdx: bIdx,
             bEndIdx: bIdx + 1,
           });
+        }
+
+        if (options.docBHasStyle && (isSupA !== isSupB || isSubA !== isSubB)) {
+          const expScript = isSupA ? 'superscript' : isSubA ? 'subscript' : 'normal script';
+          const foundScript = isSupB ? 'superscript' : isSubB ? 'subscript' : 'normal script';
+          const issueMsg = `Expected ${expScript} formatting; found ${foundScript}.`;
+          formattingErrors.push({
+            word: bt.raw,
+            clean: bt.clean,
+            expected: expScript,
+            found: foundScript,
+            issue: issueMsg,
+            details: issueMsg,
+            type: 'script_mismatch',
+            category: 'Formatting (Superscript / Subscript)',
+            bStartIdx: bIdx,
+            bEndIdx: bIdx + 1,
+          });
+        }
+
+        // Check relative font size differences (mobile-safe: ignores uniform document-wide scaling)
+        if (options.docBHasFontSize && ct.fontSize > 0 && bt.fontSize > 0 && !isSupA && !isSubA && !isSupB && !isSubB) {
+          const baseA = options.baseSizeA || ct.fontSize;
+          const baseB = options.baseSizeB || bt.fontSize;
+          const absDiff = Math.abs(ct.fontSize - bt.fontSize);
+          const relA = ct.fontSize / baseA;
+          const relB = bt.fontSize / baseB;
+          const relDiff = Math.abs(relA - relB) / Math.max(relA, relB, 0.01);
+          const sameBaseScale = Math.abs(baseA - baseB) < 1;
+          if ((sameBaseScale && absDiff >= 1.5) || (!sameBaseScale && relDiff >= 0.18 && absDiff >= 1.5)) {
+            const issueMsg = `Font Size Mismatch: Expected ${ct.fontSize}pt; found ${bt.fontSize}pt.`;
+            formattingErrors.push({
+              word: bt.raw,
+              clean: bt.clean,
+              expected: `${ct.fontSize}pt`,
+              found: `${bt.fontSize}pt`,
+              issue: issueMsg,
+              details: issueMsg,
+              type: 'size_mismatch',
+              category: 'Formatting (Font Size)',
+              bStartIdx: bIdx,
+              bEndIdx: bIdx + 1,
+            });
+          }
         }
 
         // Check text color differences (headings and intentional alert/brand colors)
@@ -2024,7 +2299,7 @@ function alignTokensLcs(bTokens, cSlice, canonicalWordsSet, options = {}) {
       continue;
     }
 
-    if (ct && isTokensEquivalent(ct, bt) && !hasDifferentNumbers(ct, bt)) {
+    if (ct && isTokensEquivalent(ct, bt, isOcr) && !hasDifferentNumbers(ct, bt)) {
       continue;
     }
 
@@ -2035,7 +2310,7 @@ function alignTokensLcs(bTokens, cSlice, canonicalWordsSet, options = {}) {
       const cleanA = (ct.clean || '').toLowerCase();
       const stripA = stripAlphanum(ct.raw);
 
-      if (cleanB === cleanA || stripB === stripA || isOcrWordMatch(cleanA, cleanB)) {
+      if (cleanB === cleanA || stripB === stripA || (isOcr && isOcrWordMatch(cleanA, cleanB))) {
         continue;
       }
 
@@ -2083,7 +2358,7 @@ function alignTokensLcs(bTokens, cSlice, canonicalWordsSet, options = {}) {
         (stripA === 'in' && stripB === 'on') || (stripA === 'on' && stripB === 'in') ||
         (stripA === 'to' && stripB === 'of') || (stripA === 'of' && stripB === 'to');
 
-      if (!isGrammarSubst && cSlice.some((cTok) => isTokensEquivalent(cTok, bt) || isOcrWordMatch(stripAlphanum(cTok.raw), stripB))) {
+      if (!isGrammarSubst && cSlice.some((cTok) => isTokensEquivalent(cTok, bt, isOcr) || (isOcr && isOcrWordMatch(stripAlphanum(cTok.raw), stripB)))) {
         continue;
       }
 
@@ -2156,20 +2431,46 @@ export function compareIsiLineByLine(textA, textB, options = {}) {
     }));
   }
 
-  const linesB = classifiedB.isiLines;
+  // If Document B has an explicit ISI block, keep strict ISI isolation (ignore marketing banners/footers).
+  // Otherwise (e.g. standard/reference/test PDFs without an "Important Safety Information" heading),
+  // review ALL extracted lines word-by-word so no comments or errors are ever missed!
+  const linesB = classifiedB.isiLines.length > 0 ? classifiedB.isiLines : classifiedB.nonIsiLines;
   const nonIsiLinesB = classifiedB.nonIsiLines;
   const nonIsiLinesA = classifiedA.nonIsiLines.filter(
     (l) => !/training asset only/i.test(l.clean) && !/editorial qa/i.test(l.clean)
   );
+  if (classifiedA.isiLines.length === 0 && classifiedB.isiLines.length === 0 && nonIsiLinesA.length > 0) {
+    linesA = nonIsiLinesA;
+  }
 
-  // Fallback: If no structured headings detected, search for safety terms
+  // Fallback: If no lines extracted at all, search for safety terms
   if (linesB.length === 0 && nonIsiLinesB.length === 0) {
     return compareTargetedIsiFallback(textA, textB);
   }
 
-  // Detect whether Document B has explicit font styling / color metadata (vs plain text / scanned image OCR)
-  const docBHasStyle = linesB.some((l) => (l.tokens || []).some((t) => t.isBold || t.isItalic || t.isUnderline));
+  // Helper to compute median body font size (ignores superscripts/subscripts & extreme headings)
+  const getMedianFontSize = (lines) => {
+    const sizes = [];
+    for (const l of lines) {
+      for (const t of l.tokens || []) {
+        if (t.fontSize > 0 && !t.isSuperscript && !t.isSubscript) {
+          sizes.push(t.fontSize);
+        }
+      }
+    }
+    if (sizes.length === 0) return null;
+    sizes.sort((a, b) => a - b);
+    return sizes[Math.floor(sizes.length / 2)];
+  };
+
+  // Detect whether Document B has explicit font styling / size / color metadata (vs plain text / scanned image OCR)
+  const docBHasStyle = linesB.some((l) =>
+    (l.tokens || []).some((t) => t.isBold || t.isItalic || t.isUnderline || t.isSuperscript || t.isSubscript || t.hasSuperscript || t.hasSubscript)
+  );
   const docBHasColor = linesB.some((l) => (l.tokens || []).some((t) => t.color || (t.colorCategory && t.colorCategory !== 'black')));
+  const baseSizeA = getMedianFontSize(linesA);
+  const baseSizeB = getMedianFontSize(linesB);
+  const docBHasFontSize = !!(baseSizeA && baseSizeB);
 
   // Flatten canonical reference lines into indexed tokens with line mapping
   const canonicalTokens = [];
@@ -2519,7 +2820,14 @@ export function compareIsiLineByLine(textA, textB, options = {}) {
       tokenCursor,
       Math.min(canonicalTokens.length, tokenCursor + bTokens.length + 12)
     );
-    const alignmentRes = alignTokensLcs(bTokens, cSlice, canonicalWordsSet, { docBHasStyle, docBHasColor });
+    const alignmentRes = alignTokensLcs(bTokens, cSlice, canonicalWordsSet, {
+      docBHasStyle,
+      docBHasColor,
+      docBHasFontSize,
+      baseSizeA,
+      baseSizeB,
+      isOcr: !!(lineB && lineB.box),
+    });
     tokenCursor += alignmentRes.consumedCount;
     issues.push(...alignmentRes.issues);
     wordErrors.push(...alignmentRes.wordErrors);
@@ -2795,11 +3103,25 @@ export function compareIsiLineByLine(textA, textB, options = {}) {
   const colorCount = proofreadingErrors.filter((e) => (e.category || '').toLowerCase().includes('color')).length;
   const formattingCount = proofreadingErrors.filter((e) => {
     const cat = (e.category || '').toLowerCase();
-    return cat.includes('format') || cat.includes('bold') || cat.includes('italic') || cat.includes('underline');
+    return (
+      cat.includes('format') ||
+      cat.includes('bold') ||
+      cat.includes('italic') ||
+      cat.includes('underline') ||
+      cat.includes('size') ||
+      cat.includes('super') ||
+      cat.includes('sub')
+    );
   }).length;
   const textErrorsCount = proofreadingErrors.filter((e) => {
     const cat = (e.category || '').toLowerCase();
-    return !cat.includes('format') && !cat.includes('color');
+    return (
+      !cat.includes('format') &&
+      !cat.includes('color') &&
+      !cat.includes('size') &&
+      !cat.includes('super') &&
+      !cat.includes('sub')
+    );
   }).length;
 
   const errorSummary = {

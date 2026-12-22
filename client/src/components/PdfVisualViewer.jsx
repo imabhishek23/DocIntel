@@ -70,11 +70,29 @@ const CLIENT_STOP_WORDS = new Set([
 function isIgnoredWordError(we, expectedText) {
   if (!we || !we.word) return true;
   // Formatting errors must NEVER be ignored
-  if (we.type === 'color' || we.type === 'color_mismatch' || we.type === 'style_mismatch' || we.type === 'formatting') return false;
+  if (
+    we.type === 'color' ||
+    we.type === 'color_mismatch' ||
+    we.type === 'style_mismatch' ||
+    we.type === 'script_mismatch' ||
+    we.type === 'size_mismatch' ||
+    we.type === 'formatting'
+  ) return false;
   // Number errors must NEVER be ignored
   if (we.type === 'number') return false;
-  // Punctuation errors must NEVER be ignored
-  if (we.type === 'punctuation' || we.type === 'punctuation_missing' || we.type === 'missing_punctuation' || (we.category && we.category.toLowerCase().includes('punctuation'))) return false;
+  // Punctuation, spacing, and capitalization errors must NEVER be ignored
+  if (
+    we.type === 'punctuation' ||
+    we.type === 'punctuation_missing' ||
+    we.type === 'missing_punctuation' ||
+    we.type === 'spacing' ||
+    we.type === 'capitalization' ||
+    (we.category && (
+      we.category.toLowerCase().includes('punctuation') ||
+      we.category.toLowerCase().includes('spacing') ||
+      we.category.toLowerCase().includes('capitalization')
+    ))
+  ) return false;
 
   const cleanWord = we.word.toLowerCase().replace(/[^a-z0-9]/g, '');
   const cleanExp = (we.expected || '').toLowerCase().replace(/[^a-z0-9]/g, '');
@@ -453,12 +471,91 @@ function computePageHighlights(
           we.type === 'punctuation' ||
           we.type === 'punctuation_missing' ||
           we.type === 'missing_punctuation' ||
-          (we.category && we.category.toLowerCase().includes('punctuation')) ||
+          we.type === 'spacing' ||
+          we.type === 'capitalization' ||
+          (we.category && (
+            we.category.toLowerCase().includes('punctuation') ||
+            we.category.toLowerCase().includes('spacing') ||
+            we.category.toLowerCase().includes('capitalization')
+          )) ||
           ((we.clean === 'has' && we.expected?.toLowerCase() === 'have') || (we.clean === 'have' && we.expected?.toLowerCase() === 'has')) ||
           ((we.clean === 'is' && we.expected?.toLowerCase() === 'are') || (we.clean === 'are' && we.expected?.toLowerCase() === 'is')) ||
-          (we.type === 'word_changed' && !expWordsSet.has(we.clean?.toLowerCase()) && !isOcrWordMatch(we.expected, we.word)) ||
-          (we.type === 'spelling' && !expWordsSet.has(we.clean?.toLowerCase()) && !isOcrWordMatch(we.expected, we.word))
+          (we.type === 'word_changed' && !expWordsSet.has(we.clean?.toLowerCase())) ||
+          (we.type === 'spelling' && !expWordsSet.has(we.clean?.toLowerCase()))
       );
+
+      // Exact OCR word-box resolver: prefers real Tesseract per-word boxes [x, y, w, h, text]
+      // and falls back to strict word-boundary matching (never clips inside words like "APRETUDE" or "status")
+      const findWordBoxInLine = (targetWord) => {
+        if (!targetWord) return null;
+        const tLower = targetWord.toLowerCase();
+        const tClean = tLower.replace(/[^a-z0-9]/g, '');
+
+        if (Array.isArray(lr.box?.words) && lr.box.words.length > 0) {
+          const wordsArr = lr.box.words;
+          const targetParts = targetWord.split(/\s+/).filter(Boolean);
+          if (targetParts.length > 1) {
+            for (let wi = 0; wi <= wordsArr.length - targetParts.length; wi++) {
+              const allMatch = targetParts.every((tp, off) => {
+                const wText = (wordsArr[wi + off]?.[4] || '').toLowerCase();
+                return wText === tp.toLowerCase() || wText.replace(/[^a-z0-9]/g, '') === tp.toLowerCase().replace(/[^a-z0-9]/g, '');
+              });
+              if (allMatch) {
+                const first = wordsArr[wi];
+                const last = wordsArr[wi + targetParts.length - 1];
+                const r = viewport.convertToViewportRectangle([
+                  first[0],
+                  Math.min(first[1], last[1]),
+                  last[0] + last[2],
+                  Math.max(first[1] + first[3], last[1] + last[3]),
+                ]);
+                return {
+                  x: Math.round(Math.min(r[0], r[2]) / dpr),
+                  y: Math.round(Math.min(r[1], r[3]) / dpr),
+                  w: Math.max(10, Math.round(Math.abs(r[2] - r[0]) / dpr)),
+                  h: Math.max(12, Math.round(Math.abs(r[3] - r[1]) / dpr)),
+                };
+              }
+            }
+          } else {
+            const matchedW =
+              wordsArr.find((w) => (w?.[4] || '').toLowerCase() === tLower) ||
+              (tClean ? wordsArr.find((w) => (w?.[4] || '').toLowerCase().replace(/[^a-z0-9]/g, '') === tClean) : null);
+            if (matchedW) {
+              const r = viewport.convertToViewportRectangle([
+                matchedW[0],
+                matchedW[1],
+                matchedW[0] + matchedW[2],
+                matchedW[1] + matchedW[3],
+              ]);
+              return {
+                x: Math.round(Math.min(r[0], r[2]) / dpr),
+                y: Math.round(Math.min(r[1], r[3]) / dpr),
+                w: Math.max(10, Math.round(Math.abs(r[2] - r[0]) / dpr)),
+                h: Math.max(12, Math.round(Math.abs(r[3] - r[1]) / dpr)),
+              };
+            }
+          }
+        }
+
+        let idxInLine = -1;
+        try {
+          const escapedWord = targetWord.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const boundaryMatch = new RegExp(`(?:^|[^a-zA-Z0-9])(${escapedWord})(?:$|[^a-zA-Z0-9])`, 'i').exec(lr.text);
+          if (boundaryMatch) {
+            idxInLine = boundaryMatch.index + (boundaryMatch[0].startsWith(boundaryMatch[1]) ? 0 : 1);
+          }
+        } catch (_) {}
+        if (idxInLine < 0) return null;
+
+        const charW = cssBox.w / (lr.text.length || 1);
+        return {
+          x: Math.round(cssBox.x + idxInLine * charW),
+          y: Math.max(0, cssBox.y - 1),
+          w: Math.max(12, Math.round((targetWord.length || 2) * charW)),
+          h: cssBox.h + 2,
+        };
+      };
 
       const isLineMatch = lr.color === 'green' || isWordsSubset;
       const realWordErrors = (isWordsSubset && !hasTrueDiscrepancy)
@@ -492,15 +589,21 @@ function computePageHighlights(
         realWordErrors.forEach((we, wIdx) => {
           const weWord = we.word || we.clean;
           if (!weWord) return;
-          const isPunctuationType =
+          const isStrictContentType =
             we.type === 'punctuation' ||
             we.type === 'punctuation_missing' ||
             we.type === 'missing_punctuation' ||
             we.type === 'extra_punctuation' ||
-            (we.category && we.category.toLowerCase().includes('punctuation'));
+            we.type === 'spacing' ||
+            we.type === 'capitalization' ||
+            (we.category && (
+              we.category.toLowerCase().includes('punctuation') ||
+              we.category.toLowerCase().includes('spacing') ||
+              we.category.toLowerCase().includes('capitalization')
+            ));
           const cleanWe = weWord.toLowerCase().replace(/[^a-z0-9]/g, '');
           const cleanExp = (we.expected || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-          if (!isPunctuationType && cleanWe && cleanExp) {
+          if (!isStrictContentType && cleanWe && cleanExp) {
             if (cleanWe === cleanExp || isOcrWordMatch(cleanExp, cleanWe)) return;
             const digitsA = (we.expected || '').match(/\d+(?:\.\d+)?/g)?.join('') || '';
             const digitsB = weWord.match(/\d+(?:\.\d+)?/g)?.join('') || '';
@@ -508,7 +611,7 @@ function computePageHighlights(
           }
 
           // User directive: If words match across line breaks, it is ignorable! Never box approved master words in red!
-          if (!isPunctuationType && cleanWe && (expWordsSet.has(cleanWe) || (cleanExpected && cleanExpected.includes(cleanWe)))) {
+          if (!isStrictContentType && cleanWe && (expWordsSet.has(cleanWe) || (cleanExpected && cleanExpected.includes(cleanWe)))) {
             const isGrammarSubst =
               (cleanExp === 'has' && cleanWe === 'have') || (cleanExp === 'have' && cleanWe === 'has') ||
               (cleanExp === 'is' && cleanWe === 'are') || (cleanExp === 'are' && cleanWe === 'is');
@@ -517,25 +620,8 @@ function computePageHighlights(
             }
           }
 
-          let idxInLine = -1;
-          try {
-            const escapedWord = weWord.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-            const wordMatch = new RegExp(`\\b${escapedWord}\\b`, 'i').exec(lr.text);
-            idxInLine = wordMatch ? wordMatch.index : lr.text.toLowerCase().indexOf(weWord.toLowerCase());
-          } catch (_) {
-            idxInLine = lr.text.toLowerCase().indexOf(weWord.toLowerCase());
-          }
-          if (idxInLine < 0) return;
-
-          const charW = cssBox.w / (lr.text.length || 1);
-          const wordX = Math.round(cssBox.x + idxInLine * charW);
-          const wordW = Math.max(14, Math.round((weWord.length || 3) * charW));
-          const wordBox = {
-            x: wordX,
-            y: Math.max(0, cssBox.y - 1),
-            w: wordW,
-            h: cssBox.h + 2,
-          };
+          const wordBox = findWordBoxInLine(weWord);
+          if (!wordBox) return;
 
           const errCategory =
             we.type === 'number'
@@ -591,25 +677,8 @@ function computePageHighlights(
           const feWord = fe.word || fe.clean;
           if (!feWord) return;
 
-          let idxInLine = -1;
-          try {
-            const escapedWord = feWord.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-            const wordMatch = new RegExp(`\\b${escapedWord}\\b`, 'i').exec(lr.text);
-            idxInLine = wordMatch ? wordMatch.index : lr.text.toLowerCase().indexOf(feWord.toLowerCase());
-          } catch (_) {
-            idxInLine = lr.text.toLowerCase().indexOf(feWord.toLowerCase());
-          }
-          if (idxInLine < 0) return;
-
-          const charW = cssBox.w / (lr.text.length || 1);
-          const wordX = Math.round(cssBox.x + idxInLine * charW);
-          const wordW = Math.max(14, Math.round((feWord.length || 3) * charW));
-          const wordBox = {
-            x: wordX,
-            y: Math.max(0, cssBox.y - 1),
-            w: wordW,
-            h: cssBox.h + 2,
-          };
+          const wordBox = findWordBoxInLine(feWord);
+          if (!wordBox) return;
 
           const isColor = fe.type === 'color_mismatch';
           const issueMsg = fe.details || fe.issue || `Expected ${fe.expected} text; found ${fe.found}.`;
@@ -828,14 +897,20 @@ function computePageHighlights(
             we.type === 'punctuation' ||
             we.type === 'punctuation_missing' ||
             we.type === 'missing_punctuation' ||
-            (we.category && we.category.toLowerCase().includes('punctuation')) ||
+            we.type === 'spacing' ||
+            we.type === 'capitalization' ||
+            (we.category && (
+              we.category.toLowerCase().includes('punctuation') ||
+              we.category.toLowerCase().includes('spacing') ||
+              we.category.toLowerCase().includes('capitalization')
+            )) ||
             ((we.clean === 'has' && we.expected?.toLowerCase() === 'have') || (we.clean === 'have' && we.expected?.toLowerCase() === 'has')) ||
             ((we.clean === 'is' && we.expected?.toLowerCase() === 'are') || (we.clean === 'are' && we.expected?.toLowerCase() === 'is')) ||
-            (we.type === 'word_changed' && !expWordsSet.has(we.clean?.toLowerCase()) && !isOcrWordMatch(we.expected, we.word)) ||
-            (we.type === 'spelling' && !expWordsSet.has(we.clean?.toLowerCase()) && !isOcrWordMatch(we.expected, we.word))
+            (we.type === 'word_changed' && !expWordsSet.has(we.clean?.toLowerCase())) ||
+            (we.type === 'spelling' && !expWordsSet.has(we.clean?.toLowerCase()))
         );
 
-        // User Requirement: Highlight line in green; only mark specific word mismatches (wrong numbers, real changed words) in red! Never mark color errors or approved master words!
+        // User Requirement: Highlight line in green; only mark specific word mismatches (wrong numbers, real changed words, spelling, caps, spacing, punctuation) in red!
         const realWordErrors = (isPlExactMatch && !hasTrueDiscrepancy)
           ? []
           : (matchedLr.wordErrors || []).filter(
@@ -915,29 +990,37 @@ function computePageHighlights(
 
             let wordBox = null;
             const isColorType = we.type === 'color' || we.type === 'color_mismatch';
-            const isPunctuationType =
+            const isStrictContentType =
               we.type === 'punctuation' ||
               we.type === 'punctuation_missing' ||
               we.type === 'missing_punctuation' ||
               we.type === 'extra_punctuation' ||
-              (we.category && we.category.toLowerCase().includes('punctuation'));
+              we.type === 'spacing' ||
+              we.type === 'capitalization' ||
+              we.type === 'word_changed' ||
+              we.type === 'spelling' ||
+              (we.category && (
+                we.category.toLowerCase().includes('punctuation') ||
+                we.category.toLowerCase().includes('spacing') ||
+                we.category.toLowerCase().includes('capitalization')
+              ));
             const cleanWeWord = weWord.toLowerCase().replace(/[^a-z0-9]/g, '');
             const cleanExpWord = (we.expected || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-            if (!isColorType && !isPunctuationType && cleanWeWord && cleanExpWord) {
+            if (!isColorType && !isStrictContentType && cleanWeWord && cleanExpWord) {
               if (cleanWeWord === cleanExpWord || isOcrWordMatch(cleanExpWord, cleanWeWord)) return;
               const digitsA = (we.expected || '').match(/\d+(?:\.\d+)?/g)?.join('') || '';
               const digitsB = weWord.match(/\d+(?:\.\d+)?/g)?.join('') || '';
               if (digitsA && digitsB && digitsA === digitsB && (cleanExpWord.includes(cleanWeWord) || cleanWeWord.includes(cleanExpWord))) return;
             }
 
-            if (!isColorType && !isPunctuationType && cleanWeWord && CLIENT_STOP_WORDS.has(cleanWeWord)) {
+            if (!isColorType && !isStrictContentType && cleanWeWord && CLIENT_STOP_WORDS.has(cleanWeWord)) {
               if (cleanExpected && cleanExpected.includes(cleanWeWord)) return;
               const expWords = (matchedLr.expected || '').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
               if (expWords.includes(cleanWeWord)) return;
             }
 
             // User directive: If words match across line breaks, it is ignorable! Never box approved master words in red!
-            if (!isColorType && !isPunctuationType && cleanWeWord) {
+            if (!isColorType && !isStrictContentType && cleanWeWord) {
               if (expWordsSet.has(cleanWeWord) || (cleanExpected && cleanExpected.includes(cleanWeWord))) {
                 const isGrammarSubst =
                   (cleanExpWord === 'has' && cleanWeWord === 'have') || (cleanExpWord === 'have' && cleanWeWord === 'has') ||
@@ -952,10 +1035,10 @@ function computePageHighlights(
               for (const item of pl.lineItems) {
                 const itemStr = (item.str || '').trim();
                 const cleanItemStr = itemStr.toLowerCase().replace(/[^a-z0-9]/g, '');
-                if (!isColorType && !isPunctuationType && cleanItemStr && cleanExpWord && (cleanItemStr === cleanExpWord || isOcrWordMatch(cleanExpWord, cleanItemStr))) return;
-                if (!isColorType && !isPunctuationType && itemStr.toLowerCase() === (we.expected || '').toLowerCase()) return;
+                if (!isColorType && !isStrictContentType && cleanItemStr && cleanExpWord && (cleanItemStr === cleanExpWord || isOcrWordMatch(cleanExpWord, cleanItemStr))) return;
+                if (!isColorType && !isStrictContentType && itemStr.toLowerCase() === (we.expected || '').toLowerCase()) return;
 
-                if (itemStr.toLowerCase() === weWord.toLowerCase() || (cleanWeWord && cleanItemStr === cleanWeWord)) {
+                if (itemStr === weWord || (we.type !== 'capitalization' && itemStr.toLowerCase() === weWord.toLowerCase()) || (we.type !== 'capitalization' && cleanWeWord && cleanItemStr === cleanWeWord)) {
                   wordBox = {
                     x: Math.round(item.x - 1),
                     y: Math.round(item.y - 1),
@@ -966,9 +1049,10 @@ function computePageHighlights(
                 }
 
                 // Strictly whole-word boundary match inside multi-word item (NEVER match inside a larger word!)
-                if (itemStr.length > weWord.length) {
+                if (itemStr.length >= weWord.length) {
                   const escapedWord = weWord.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-                  const boundaryRegex = new RegExp(`(?:^|[^a-zA-Z0-9])(${escapedWord})(?:$|[^a-zA-Z0-9])`, 'i');
+                  const flags = we.type === 'capitalization' ? '' : 'i';
+                  const boundaryRegex = new RegExp(`(?:^|[^a-zA-Z0-9])(${escapedWord})(?:$|[^a-zA-Z0-9])`, flags);
                   const match = boundaryRegex.exec(itemStr);
                   if (match) {
                     const matchOffset = match.index + (match[0].startsWith(match[1]) ? 0 : 1);
@@ -987,9 +1071,10 @@ function computePageHighlights(
 
             if (!wordBox) {
               const escapedWord = weWord.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+              const flags = we.type === 'capitalization' ? '' : 'i';
               let wordMatch = null;
               try {
-                wordMatch = new RegExp(`(?:^|[^a-zA-Z0-9])(${escapedWord})(?:$|[^a-zA-Z0-9])`, 'i').exec(pl.text);
+                wordMatch = new RegExp(`(?:^|[^a-zA-Z0-9])(${escapedWord})(?:$|[^a-zA-Z0-9])`, flags).exec(pl.text);
               } catch (_) {}
               if (wordMatch) {
                 const matchOffset = wordMatch.index + (wordMatch[0].startsWith(wordMatch[1]) ? 0 : 1);
@@ -1000,17 +1085,6 @@ function computePageHighlights(
                   w: Math.max(14, Math.round(weWord.length * charW + 2)),
                   h: safeLineH,
                 };
-              } else {
-                const idxInLine = pl.text.toLowerCase().indexOf(weWord.toLowerCase());
-                if (idxInLine >= 0) {
-                  const charW = safeLineBox.w / (pl.text.length || 1);
-                  wordBox = {
-                    x: Math.round(safeLineBox.x + idxInLine * charW - 1),
-                    y: Math.round(safeLineBox.y - 1),
-                    w: Math.max(14, Math.round(weWord.length * charW + 2)),
-                    h: safeLineH,
-                  };
-                }
               }
             }
 
@@ -2349,7 +2423,11 @@ export default function PdfVisualViewer({
                     ? 'bg-pink-50 border-pink-300 text-pink-900'
                     : err.category === 'Numbers & Units' || err.category === 'Number Mismatch'
                     ? 'bg-cyan-50 border-cyan-300 text-cyan-950'
-                    : err.category === 'Formatting (Bold / Italic)' || err.category === 'Formatting (Underline)'
+                    : err.category === 'Formatting (Bold / Italic)' ||
+                      err.category === 'Formatting (Underline)' ||
+                      (err.category || '').toLowerCase().includes('format') ||
+                      (err.category || '').toLowerCase().includes('super') ||
+                      (err.category || '').toLowerCase().includes('size')
                     ? 'bg-purple-50 border-purple-300 text-purple-900'
                     : 'bg-rose-50 border-rose-300 text-rose-900';
 

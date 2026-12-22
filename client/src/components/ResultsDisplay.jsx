@@ -724,7 +724,12 @@ export default function ResultsDisplay({ result: rawResult, mode = 'analyze', on
         if ((mismatchFilter === 'Word Mistake' || mismatchFilter === 'Spelling / Word Mismatch') && !(item.errorType?.toLowerCase().includes('spelling') || item.errorType?.toLowerCase().includes('word') || item.errorType?.toLowerCase().includes('changed'))) return false;
         if (mismatchFilter === 'Punctuation' && !item.errorType?.toLowerCase().includes('punctuation')) return false;
         if (mismatchFilter === 'Capitalization' && !item.errorType?.toLowerCase().includes('capitalization') && !item.errorType?.toLowerCase().includes('case')) return false;
-        if (mismatchFilter === 'Formatting (Bold / Italic)' && !item.errorType?.toLowerCase().includes('format') && !item.errorType?.toLowerCase().includes('bold') && !item.errorType?.toLowerCase().includes('italic') && !item.errorType?.toLowerCase().includes('underline')) return false;
+        if (
+          mismatchFilter === 'Formatting (Bold / Italic)' &&
+          !['format', 'bold', 'italic', 'underline', 'size', 'super', 'sub'].some((k) =>
+            item.errorType?.toLowerCase().includes(k)
+          )
+        ) return false;
         if (mismatchFilter === 'Spacing' && !item.errorType?.toLowerCase().includes('spacing')) return false;
       }
       if (mismatchSearchQuery) {
@@ -2312,7 +2317,7 @@ export default function ResultsDisplay({ result: rawResult, mode = 'analyze', on
                 { id: 'Capitalization', label: `🔤 Capitalization (${mismatchReport.filter((m) => m.errorType?.toLowerCase().includes('capitalization') || m.errorType?.toLowerCase().includes('case')).length})` },
                 { id: 'Punctuation', label: `⸲ Punctuation (${mismatchReport.filter((m) => m.errorType?.toLowerCase().includes('punctuation')).length})` },
                 { id: 'Spacing', label: `␣ Spacing (${mismatchReport.filter((m) => m.errorType?.toLowerCase().includes('spacing')).length})` },
-                { id: 'Formatting (Bold / Italic)', label: `🔠 Formatting (${mismatchReport.filter((m) => m.errorType?.toLowerCase().includes('format') || m.errorType?.toLowerCase().includes('bold') || m.errorType?.toLowerCase().includes('italic') || m.errorType?.toLowerCase().includes('underline')).length})` },
+                { id: 'Formatting (Bold / Italic)', label: `🔠 Formatting (${mismatchReport.filter((m) => ['format', 'bold', 'italic', 'underline', 'size', 'super', 'sub'].some((k) => m.errorType?.toLowerCase().includes(k))).length})` },
               ].map((f) => (
                 <button
                   key={f.id}
@@ -2481,15 +2486,25 @@ export default function ResultsDisplay({ result: rawResult, mode = 'analyze', on
           </div>
 
           {/* List of discrepancies */}
-          {proofreadingErrors.filter((e) => {
-            if (proofCategoryFilter === 'all') return true;
-            if (proofCategoryFilter === 'Color Mismatch') return e.category.includes('Color');
-            if (proofCategoryFilter === 'Numbers & Units') return e.category.includes('Number');
-            if (proofCategoryFilter === 'Word Mismatch') return e.category.includes('Word') || e.category.includes('Spelling');
-            if (proofCategoryFilter === 'Missing Word') return e.category.includes('Missing');
-            if (proofCategoryFilter === 'Extra Word') return e.category.includes('Extra');
-            return e.category === proofCategoryFilter;
-          }).length === 0 ? (
+          {(() => {
+            const matchesProofCategory = (e) => {
+              const cat = (e.category || '').toLowerCase();
+              if (proofCategoryFilter === 'all') return true;
+              if (proofCategoryFilter === 'Color Mismatch') return cat.includes('color');
+              if (proofCategoryFilter === 'Numbers & Units') return cat.includes('number');
+              if (proofCategoryFilter === 'Word Mismatch') return cat.includes('word') || cat.includes('spelling');
+              if (proofCategoryFilter === 'Missing Word') return cat.includes('missing');
+              if (proofCategoryFilter === 'Extra Word') return cat.includes('extra');
+              if (proofCategoryFilter === 'Capitalization') return cat.includes('capitalization') || cat.includes('case');
+              if (proofCategoryFilter === 'Spacing') return cat.includes('spacing');
+              if (proofCategoryFilter === 'Punctuation') return cat.includes('punctuation');
+              if (proofCategoryFilter === 'Formatting (Bold / Italic)') {
+                return ['format', 'bold', 'italic', 'underline', 'size', 'super', 'sub'].some((k) => cat.includes(k));
+              }
+              return e.category === proofCategoryFilter;
+            };
+            const filteredProofErrors = proofreadingErrors.filter(matchesProofCategory);
+            return filteredProofErrors.length === 0 ? (
             <div className="rounded-2xl border border-slate-200 bg-white p-8 text-center text-slate-500">
               <CheckCircle2 className="h-8 w-8 text-emerald-500 mx-auto mb-2" />
               <p className="font-bold text-slate-800">No discrepancies found under this filter.</p>
@@ -2497,8 +2512,7 @@ export default function ResultsDisplay({ result: rawResult, mode = 'analyze', on
             </div>
           ) : (
             <div className="grid gap-3">
-              {proofreadingErrors
-                .filter((e) => proofCategoryFilter === 'all' || e.category === proofCategoryFilter)
+              {filteredProofErrors
                 .map((err, idx) => (
                   <div
                     key={err.id || idx}
@@ -2575,7 +2589,8 @@ export default function ResultsDisplay({ result: rawResult, mode = 'analyze', on
                   </div>
                 ))}
             </div>
-          )}
+          );
+          })()}
         </div>
       )}
 
